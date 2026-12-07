@@ -123,9 +123,14 @@ export class WatchdogLock {
       await tx.put("leaseUntil", Date.now() + 300000);
       return true;
     });
-    if (!acquired) return Response.json({status:"LOCKED"});
+    if (!acquired) {
+      console.info("LOCKED");
+      return Response.json({status:"LOCKED"});
+    }
+    console.info("LOCK_ACQUIRED");
     // Keep the lease until expiry even if dispatch outcome is ambiguous.
     const result = await check(this.env);
+    console.info("LOCK_CHECK_RESULT", JSON.stringify(result));
     return Response.json(result);
   }
 }
