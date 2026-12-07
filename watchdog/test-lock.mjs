@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+const source = await readFile(new URL("./src/index.js", import.meta.url), "utf8");
+const { WatchdogLock } = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+let now = Date.parse("2026-12-07T10:00:00Z");
+Date.now = () => now;
+let lease = 0, queue = Promise.resolve(), dispatches = 0;
+const storage = {transaction(fn) {
+  const task = queue.then(() => fn({get: async () => lease, put: async (_,v) => {lease=v;}}));
+  queue = task.catch(() => {});
+  return task;
+}};
+const state = new Map();
+const env = {GITHUB_TOKEN:"offline", WATCHDOG_STATE:{get:async k=>state.get(k),put:async(k,v)=>state.set(k,v)}};
+let runs = [];
+globalThis.fetch = async (url, options) => {
+  if (!url.startsWith("https://api.github.com/")) throw Error("Unexpected network");
+  if (url.endsWith("/dispatches")) {dispatches++;return new Response(null,{status:204});}
+  return Response.json({workflow_runs:runs});
+};
+const lock = new WatchdogLock({storage},env);
+const invoke = async () => (await lock.fetch(new Request("https://internal/check",{method:"POST"}))).json();
+const results = await Promise.all(Array.from({length:8},invoke));
+assert.equal(results.filter(x=>x.status==="LOCKED").length,7);
+assert.equal(dispatches,1);
+now+=300001;
+assert.equal((await invoke()).status,"COOLDOWN");
+assert.equal(dispatches,1);
+now+=15*60000;
+runs=[{id:1,event:"push",status:"in_progress",created_at:new Date(now-30*60000).toISOString()}];
+assert.equal((await invoke()).status,"RUNNING");
+assert.equal(dispatches,1);
+now+=300001;
+runs=[{id:2,event:"schedule",status:"completed",conclusion:"success",created_at:new Date(now-19*60000).toISOString()}];
+assert.equal((await invoke()).status,"HEALTHY");
+assert.equal(dispatches,1);
+now+=300001;
+assert.equal((await invoke()).status,"dispatched");
+assert.equal(dispatches,2);
+console.log("OFFLINE WATCHDOG LEASE AND RECOVERY PASSED");
