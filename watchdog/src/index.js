@@ -65,7 +65,7 @@ async function check(env) {
     return { status: "PAUSED", reason: window.reason };
   }
   const data = await github(`/actions/workflows/${WORKFLOW}/runs?per_page=20&branch=main`, env);
-  const runs = (data.workflow_runs || []).filter(r => ["schedule", "workflow_dispatch"].includes(r.event));
+  const runs = (data.workflow_runs || []).filter(r => ["schedule", "workflow_dispatch", "push"].includes(r.event));
   const latest = runs[0];
   const active = runs.some(r => ["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status));
   const lastStart = latest ? Date.parse(latest.created_at) : 0;
@@ -75,7 +75,8 @@ async function check(env) {
   // Allow the 08:02 scheduled GitHub run to start; recover from 08:05 onward.
   const jstNow = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(now));
   const morningStartup = jstNow >= "08:00" && jstNow < "08:05";
-  const stale = !latest || age > 35;
+  const stale = !latest || now - lastStart >= 20 * 60000;
+  const failed = latest?.status === "completed" && latest?.conclusion === "failure";
   if (morningStartup) {
     console.info("MORNING_CHECK", JSON.stringify({ ageMinutes: age, active, dispatchAllowed: false }));
     return { status: "MORNING_CHECK", age };
@@ -83,14 +84,20 @@ async function check(env) {
   const state = JSON.parse(await env.WATCHDOG_STATE.get("state-public") || "{}");
   const lastDispatch = state.lastDispatch || 0;
   const cooldown = now - lastDispatch < 20 * 60000;
-  if (stale && !active && !cooldown) {
+  if ((stale || failed) && !active && !cooldown) {
+    // Recheck immediately before dispatch; KV cooldown is not an atomic lock.
+    const current = await github(`/actions/workflows/${WORKFLOW}/runs?per_page=20&branch=main`, env);
+    if ((current.workflow_runs || []).some(r => r.status !== "completed") || current.workflow_runs?.[0]?.id !== latest?.id) {
+      console.info("RECOVERY_SKIPPED_NEW_RUN");
+      return { status: "RUNNING_OR_NEW_RUN", age };
+    }
     // Write the cooldown first to reduce repeated dispatches on retried invocations.
     await env.WATCHDOG_STATE.put("state-public", JSON.stringify({ ...state, lastDispatch: now }));
     await github(`/actions/workflows/${WORKFLOW}/dispatches`, env, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ref: "main" })
     });
-    console.info("RECOVERY", JSON.stringify({ ageMinutes: age, reason: "stale_workflow" }));
+    console.info("RECOVERY", JSON.stringify({ ageMinutes: age, reason: failed ? "failed_workflow" : "stale_workflow" }));
     await notify(env, `🔄 羽毛球监控自动补跑：距离上次启动 ${age ?? "未知"} 分钟，已请求 GitHub 重新运行。`);
     return { status: "dispatched", age };
   }
