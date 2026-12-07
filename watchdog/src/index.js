@@ -112,6 +112,23 @@ async function check(env) {
   console.info(status, JSON.stringify({ ageMinutes: age, successAgeMinutes: successAge, lastRunConclusion: latest?.conclusion || null }));
   return { status, age, successAge };
 }
+// Serialize scheduled checks through one durable instance.
+export class WatchdogLock {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  async fetch(request) {
+    if (request.method !== "POST") return new Response("Method not allowed", {status:405});
+    const acquired = await this.ctx.storage.transaction(async tx => {
+      const until = await tx.get("leaseUntil") || 0;
+      if (until > Date.now()) return false;
+      await tx.put("leaseUntil", Date.now() + 300000);
+      return true;
+    });
+    if (!acquired) return Response.json({status:"LOCKED"});
+    // Keep the lease until expiry even if dispatch outcome is ambiguous.
+    const result = await check(this.env);
+    return Response.json(result);
+  }
+}
 export default {
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
@@ -120,7 +137,11 @@ export default {
         console.info("PAUSED", window.reason);
         return { status: "PAUSED", reason: window.reason };
       }
-      return check(env);
+      if (!env.WATCHDOG_LOCK) throw new Error("Missing WATCHDOG_LOCK binding");
+      const stub = env.WATCHDOG_LOCK.get(env.WATCHDOG_LOCK.idFromName("public-monitor"));
+      const response = await stub.fetch("https://internal/check", {method:"POST"});
+      if (!response.ok) throw new Error("Watchdog lock check failed");
+      return response.json();
     })().catch(async err => {
       console.error("ERROR", String(err.message));
       await notify(env, `🚨 外部守护检查失败：${String(err.message).slice(0,250)}`).catch(console.error);
