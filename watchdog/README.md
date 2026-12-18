@@ -1,24 +1,20 @@
-# Independent watchdog (Cloudflare Workers)
+# Public monitor watchdog
 
-This is an external watchdog for the existing GitHub Actions court monitor. It checks every five minutes, requests a recovery run if the latest run started over 22 minutes ago, and sends Discord notifications for recovery and failures. It does **not** replace the existing 15-minute schedule or change court-search rules.
+The Cloudflare Worker in this directory watches `kyoku0314/nagoya-badminton-monitor-public` on `main`. It dispatches only `monitor.yml` with its default read-only inputs. Keep the public workflow's 15-minute schedule enabled. The Worker checks every five minutes, so a check or a GitHub job may still start late.
 
-## One-time setup
+## Recovery policy
 
-1. Create a Cloudflare account and a Workers KV namespace named `NAGOYA_WATCHDOG_STATE`.
-2. Replace `REPLACE_WITH_KV_NAMESPACE_ID` in `wrangler.jsonc` with the KV namespace ID.
-3. Create a fine-grained GitHub token limited to repository `kyoku0314/nagoya-badminton-monitor`, with **Actions: Read and write** permission.
-4. In this directory run `npx wrangler login`, `npx wrangler secret put GITHUB_TOKEN`, and `npx wrangler secret put DISCORD_WEBHOOK_URL` (use your existing Discord webhook URL).
-5. Run `npx wrangler deploy`. The scheduled trigger is UTC, but runs every five minutes regardless of time zone.
+- Checks pause outside 08:00–24:00 JST and from December 29 through January 3 inclusive. The 08:00 check leaves room for the scheduled 08:02 job.
+- Aim for a 15-minute interval between starts. Allow 30 seconds of scheduler jitter. A running or queued job prevents recovery. Recheck the latest run ID and attempt before dispatch.
+- After a failed run or a successful run with retryable gaps, the next scan can start around minute 10. Require at least two minutes since completion and allow at most one accelerated dispatch per 30 minutes.
+- For successful jobs, accept only fresh monitor_channel_health.json data matching the latest run ID and attempt. An absent or invalid file leaves ordinary recovery in place. Dates explicitly outside the query range do not trigger acceleration.
+- The public monitor prioritizes missing dates and still scans the full offered window. This Worker never contacts the reservation site.
+- A four-minute Durable Object lease suppresses concurrent checks while allowing the following five-minute tick. Persist dispatch cooldowns in KV before sending a request. Routine on-time dispatches rely on the monitor's own Discord report.
 
-Keep tokens and webhook URLs out of git. Never paste them in a chat. The watchdog needs an external account deployment and cannot be activated by committing code alone.
+## Operations
 
-## Behavior and limitations
+Run `node watchdog/test-lock.mjs` from the repository root for the isolated regression. It uses simulated time, GitHub and KV and makes no real dispatches.
 
-- The monitor workflow already supports `workflow_dispatch`.
-- Stale threshold: 22 minutes since last workflow run was created.
-- Recovery cooldown: 20 minutes, recorded in Workers KV.
-- Running/queued jobs are not duplicated.
-- Alerts are rate-limited to one per hour.
-- GitHub and Cloudflare schedules are best-effort; this reduces missed scans but cannot guarantee zero missed runs.
-- A GitHub workflow run marked successful is not proof that every court/date was scanned. Application-level heartbeat and scan completeness checks would be a useful next enhancement.
-- Cloudflare KV is eventually consistent; simultaneous checks can theoretically race. For strict exactly-once dispatch, use a Durable Object.
+Use the existing Workers Builds configuration targeting this directory and `wrangler.jsonc`. Keep the existing WATCHDOG_STATE and WATCHDOG_LOCK bindings, migrations, cron and secrets. The GitHub token needs Actions read/write on the public monitor repository. Reading the public status file also works without repository contents permission. Never commit tokens or webhook URLs.
+
+Check the Workers Builds result and the public monitor's Actions runs after changes. The read-only /health response checks API connectivity. Only completed scan records can establish actual coverage and cadence.

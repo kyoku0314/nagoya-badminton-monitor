@@ -56,6 +56,41 @@ async function oneTimeSelfTest(env) {
   await env.WATCHDOG_STATE.put(key, JSON.stringify({ dispatched: true, completed: true }));
   console.info("SELFTEST_DISCORD_OK");
 }
+const MINUTE = 60000;
+// Allow a small amount of jitter around a five-minute Worker tick.
+const CADENCE = 15 * MINUTE - 30000;
+const EARLY_RETRY = 10 * MINUTE - 30000;
+const RECOVERY_LIMIT = 30 * MINUTE;
+
+async function retryableGap(latest, env, now) {
+  // Only the public monitor's own, fresh, same-attempt status can accelerate
+  // a successful job. A stale snapshot must never trigger an extra scan.
+  try {
+    const url = API + "/contents/monitor_channel_health.json?ref=main";
+    const opts = {headers: {...headers(env.GITHUB_TOKEN), Accept: "application/vnd.github.raw+json"}};
+    let response = await fetch(url, opts);
+    if ([403, 404].includes(response.status)) {
+      // The existing token may be Actions-only. This is a public file.
+      delete opts.headers.Authorization;
+      response = await fetch(url, opts);
+    }
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const h = await response.json();
+    const stamp = h.timestamp * 1000;
+    if (h.run_id !== String(latest.id) || h.run_attempt !== String(latest.run_attempt)
+        || !Number.isSafeInteger(h.timestamp) || stamp < Date.parse(latest.created_at) - 5000
+        || stamp > now || now - stamp > 20 * MINUTE
+        || !Number.isSafeInteger(h.planned) || h.planned < 1 || h.planned > 93
+        || !Number.isSafeInteger(h.confirmed) || h.confirmed < 0 || h.confirmed >= h.planned
+        || !Array.isArray(h.retry_dates) || h.retry_dates.length > h.planned - h.confirmed
+        || !h.retry_dates.every(d => typeof d === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(d))) return false;
+    return h.retry_dates.length > 0;
+  } catch (error) {
+    console.warn("COVERAGE_UNAVAILABLE", error.name);
+    return false;
+  }
+}
+
 async function check(env) {
   if (!env.GITHUB_TOKEN || !env.WATCHDOG_STATE) throw new Error("Missing GITHUB_TOKEN or WATCHDOG_STATE binding");
   const now = Date.now();
@@ -75,7 +110,7 @@ async function check(env) {
   // Allow the 08:02 scheduled GitHub run to start; recover from 08:05 onward.
   const jstNow = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(now));
   const morningStartup = jstNow >= "08:00" && jstNow < "08:05";
-  const stale = !latest || now - lastStart >= 20 * 60000;
+  const stale = !latest || now - lastStart >= CADENCE;
   const failed = latest?.status === "completed" && latest?.conclusion === "failure";
   if (morningStartup) {
     console.info("MORNING_CHECK", JSON.stringify({ ageMinutes: age, active, dispatchAllowed: false }));
@@ -83,23 +118,36 @@ async function check(env) {
   }
   const state = JSON.parse(await env.WATCHDOG_STATE.get("state-public") || "{}");
   const lastDispatch = state.lastDispatch || 0;
-  const cooldown = now - lastDispatch < 20 * 60000;
-  if ((stale || failed) && !active && !cooldown) {
+  const canAccelerate = !active && !stale && latest?.status === "completed"
+    && now - lastStart >= EARLY_RETRY && now - lastDispatch >= EARLY_RETRY
+    && now - (state.lastAccelerated || 0) >= RECOVERY_LIMIT
+    && now - Date.parse(latest.updated_at) >= 2 * MINUTE;
+  const accelerate = canAccelerate && (failed || (latest.conclusion === "success"
+    && await retryableGap(latest, env, now)));
+  const cooldown = now - lastDispatch < (accelerate ? EARLY_RETRY : CADENCE);
+  if ((stale || accelerate) && !active && !cooldown) {
     // Recheck immediately before dispatch; KV cooldown is not an atomic lock.
     const current = await github(`/actions/workflows/${WORKFLOW}/runs?per_page=20&branch=main`, env);
-    if ((current.workflow_runs || []).some(r => r.status !== "completed") || current.workflow_runs?.[0]?.id !== latest?.id) {
+    if ((current.workflow_runs || []).some(r => r.status !== "completed") || current.workflow_runs?.[0]?.id !== latest?.id
+        || current.workflow_runs?.[0]?.run_attempt !== latest?.run_attempt) {
       console.info("RECOVERY_SKIPPED_NEW_RUN");
       return { status: "RUNNING_OR_NEW_RUN", age };
     }
     // Write the cooldown first to reduce repeated dispatches on retried invocations.
-    await env.WATCHDOG_STATE.put("state-public", JSON.stringify({ ...state, lastDispatch: now }));
+    await env.WATCHDOG_STATE.put("state-public", JSON.stringify({
+      ...state, lastDispatch: now, ...(accelerate ? {lastAccelerated: now} : {})
+    }));
     await github(`/actions/workflows/${WORKFLOW}/dispatches`, env, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ref: "main" })
     });
-    console.info("RECOVERY", JSON.stringify({ ageMinutes: age, reason: failed ? "failed_workflow" : "stale_workflow" }));
-    await notify(env, `🔄 羽毛球监控自动补跑：距离上次启动 ${age ?? "未知"} 分钟，已请求 GitHub 重新运行。`);
-    return { status: "dispatched", age };
+    const reason = failed ? "failed_workflow" : accelerate ? "coverage_gap" : "cadence";
+    console.info("RECOVERY", JSON.stringify({ ageMinutes: age, reason }));
+    // The monitor sends the full report. Avoid another ping for an on-time run.
+    if (failed || age === null || (age >= 20 && age < 8 * 60)) {
+      await notify(env, `🔄 羽毛球监控已请求补跑，距上次启动 ${age ?? "未知"} 分钟。`);
+    }
+    return { status: "dispatched", age, reason };
   }
   // Alert only after repeated failures or prolonged absence of successful runs.
   const failing = latest?.conclusion === "failure" || (successAge !== null && successAge > 60);
@@ -108,7 +156,7 @@ async function check(env) {
     console.warn("ERROR", JSON.stringify({ reason: "monitor_failure", successAgeMinutes: successAge }));
     await notify(env, `⚠️ 羽毛球监控故障：最近运行状态 ${latest?.conclusion || latest?.status || "未知"}，距上次成功启动 ${successAge ?? "未知"} 分钟。请检查 GitHub Actions。\n${latest?.html_url || ""}`);
   }
-  const status = active ? "RUNNING" : stale ? "COOLDOWN" : "HEALTHY";
+  const status = active ? "RUNNING" : stale || failed ? "COOLDOWN" : "HEALTHY";
   console.info(status, JSON.stringify({ ageMinutes: age, successAgeMinutes: successAge, lastRunConclusion: latest?.conclusion || null }));
   return { status, age, successAge };
 }
@@ -120,7 +168,9 @@ export class WatchdogLock {
     const acquired = await this.ctx.storage.transaction(async tx => {
       const until = await tx.get("leaseUntil") || 0;
       if (until > Date.now()) return false;
-      await tx.put("leaseUntil", Date.now() + 300000);
+      // A full five-minute lease can suppress the next scheduled tick
+      // when the previous invocation started a few seconds late.
+      await tx.put("leaseUntil", Date.now() + 4 * MINUTE);
       return true;
     });
     if (!acquired) {
