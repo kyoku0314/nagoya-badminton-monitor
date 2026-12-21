@@ -172,9 +172,14 @@ async function check(env) {
   const queueKey = waiting && `${waiting.id}/${waiting.run_attempt}`;
   // One standby for our own stalled dispatch, only when both reads prove
   // that no runner has picked it up. Never cancel or replace a pending job.
-  const standby = overdue && queueDelay && active.length === 1 && sameRun(waiting,latest)
-    && latest.event === "workflow_dispatch" && Math.abs(created - lastDispatch) <= MINUTE
-    && job.phase === "QUEUED" && scan?.start && lastScan < created && state.lastStandbyKey !== queueKey
+  // GitHub may start a later schedule first. In that case require the
+  // completed schedule's own receipt and measure the gap from that scan.
+  const queuedAt = Date.parse(waiting?.created_at);
+  const knownOrder = scan?.start && (sameRun(waiting,latest) ? lastScan < queuedAt :
+    matched && latest.status === "completed" && latest.event === "schedule" && scan.start > queuedAt);
+  const standby = overdue && queueDelay && active.length === 1 && knownOrder
+    && waiting.event === "workflow_dispatch" && Math.abs(queuedAt - lastDispatch) <= MINUTE
+    && job.phase === "QUEUED" && state.lastStandbyKey !== queueKey
     && now - (state.lastStandby || 0) >= RECOVERY_LIMIT
     && now - (state.lastAccelerated || 0) >= RECOVERY_LIMIT;
   const alert = overdue && now - (state.lastGapAlert || 0) >= RECOVERY_LIMIT;

@@ -206,3 +206,36 @@ assert.equal((await invoke()).reason,"service_retry_after");
 assert.equal(dispatches,6);
 assert.equal(notices.length,0);
 console.log("OFFLINE QUEUE DELAY, SCAN FRESHNESS AND SINGLE STANDBY PASSED");
+
+// A scheduled job finished while the older Watchdog dispatch remained queued.
+const secondQueue = () => {
+  lease=0; notices.length=0; jobs=queued;
+  now=Date.parse("2026-12-21T02:20:25Z");
+  state.set("state-public",JSON.stringify({lastDispatch:now-30*minute}));
+  runs=[{...run(23,50710875238),event:"schedule",created_at:"2026-12-21T01:57:18Z",updated_at:"2026-12-21T02:01:25Z"},
+        run(30,50710107047,"queued",null)];
+  heartbeat={run_id:String(runs[0].id),run_attempt:"1",planned:64,confirmed:64,retry_dates:[],
+    started_at:Date.parse("2026-12-21T01:57:58Z")/1000,timestamp:Date.parse("2026-12-21T02:01:17Z")/1000};
+};
+secondQueue();
+const overlap=await invoke();
+assert.equal(overlap.reason,"queue_delay");
+assert.equal(overlap.scanAge,22);
+assert.equal(dispatches,7);
+assert.equal(notices.length,1);
+now+=5*minute;
+assert.equal((await invoke()).status,"QUEUE_DELAY");
+assert.equal(dispatches,7);
+for (const condition of ["fresh","missing","another-job","race","manual"]) {
+  secondQueue();
+  if (condition==="fresh") now-=5*minute;
+  if (condition==="missing") heartbeat=null;
+  if (condition==="another-job") runs.unshift(run(1,10,"in_progress",null));
+  if (condition==="race") nextJobs=working();
+  if (condition==="manual") runs[0].event="workflow_dispatch";
+  const result=await invoke();
+  assert.equal(dispatches,7,condition);
+  if (condition==="fresh") assert.equal(notices.length,0);
+  if (condition==="race") assert.equal(result.status,"RUNNING_OR_NEW_RUN");
+}
+console.log("OFFLINE OUT-OF-ORDER SCHEDULE AND QUEUE RECOVERY PASSED");
